@@ -72,6 +72,18 @@ Every wake reason, and every ignored virtual device, is logged to `%TEMP%\Screen
 
    The release exe is not code-signed, so Windows SmartScreen may warn. Some antivirus products may also flag it heuristically because it listens to global keyboard and mouse input to detect wake-up; build from source if you prefer.
 
+3. **Register UAC-free startup** (once)
+
+   ```bat
+   ScreenOff.exe --install
+   ```
+
+   This shows one UAC prompt and registers a scheduled task named `ScreenOff` that runs with highest privileges. From then on, double-clicking or using the hotkey starts ScreenOff as administrator through that task, without a UAC prompt.
+
+   Why administrator rights: a normal-privilege program receives no keyboard or mouse input at all while an **elevated window** is in the foreground (for example Clash running as administrator, Task Manager, MSI Afterburner) — Windows UIPI isolation — so the screen would not wake. Without the task, every start shows a UAC prompt; if you cancel it, ScreenOff runs without elevation and logs a "未提权" (not elevated) warning.
+
+   Run `--install` again after moving `ScreenOff.exe`; remove the task with `ScreenOff.exe --uninstall`.
+
 ## Usage
 
 Double-click `ScreenOff.exe`. The screen turns off within a second or two; move the mouse or touchpad to turn it back on, and ScreenOff exits.
@@ -83,6 +95,8 @@ For a hotkey, create a desktop shortcut to `ScreenOff.exe` and set a key such as
 | `--overlay` | Force overlay mode |
 | `--no-dim` | Do not change brightness in overlay mode |
 | `--timeout N` | Wake automatically after N seconds (for testing) |
+| `--install` | Register the scheduled task so later starts need no UAC prompt |
+| `--uninstall` | Remove the scheduled task |
 
 ## Notes
 

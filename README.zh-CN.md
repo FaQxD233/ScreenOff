@@ -72,6 +72,18 @@ ScreenOff 用 [Parsec 虚拟显示器驱动](https://github.com/nomi-san/parsec-
 
    Releases 里的 exe 没有代码签名，Windows SmartScreen 可能会提示。另外它为了判断唤醒会监听全局键盘鼠标输入，部分杀毒软件可能会启发式报毒；介意的话可以自己从源码编译。
 
+3. **注册免 UAC 启动**（只需一次）
+
+   ```bat
+   ScreenOff.exe --install
+   ```
+
+   会弹一次 UAC，然后注册一个名为 `ScreenOff` 的计划任务（最高权限运行）。之后双击或用快捷键启动时，会自动通过这个任务以管理员身份运行，不再弹 UAC。
+
+   为什么要管理员权限：普通权限的程序在**管理员窗口**（如以管理员运行的 Clash、任务管理器、MSI Afterburner）位于前台时，收不到任何键盘鼠标输入（Windows 的 UIPI 隔离），屏幕会唤不醒。没注册任务时每次启动都会弹 UAC；UAC 点了取消，就以普通权限运行，日志里会记一句“未提权”。
+
+   挪动了 `ScreenOff.exe` 的位置要重新 `--install`；删除任务用 `ScreenOff.exe --uninstall`。
+
 ## 使用
 
 双击 `ScreenOff.exe`，一两秒后屏幕熄灭；动一下鼠标或触摸板就亮回来，程序随之退出。
@@ -83,6 +95,8 @@ ScreenOff 用 [Parsec 虚拟显示器驱动](https://github.com/nomi-san/parsec-
 | `--overlay` | 强制用黑窗口模式 |
 | `--no-dim` | 黑窗口模式下不调亮度 |
 | `--timeout N` | N 秒后自动唤醒（测试用） |
+| `--install` | 注册计划任务，以后启动不再弹 UAC |
+| `--uninstall` | 删除计划任务 |
 
 ## 注意事项
 

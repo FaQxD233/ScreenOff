@@ -13,6 +13,9 @@
 // 唤醒用的那一下按键/点击会照常传给前台程序，用鼠标或触摸板滑一下唤醒最稳妥。
 // 每次唤醒原因记在 %TEMP%\ScreenOff.log。
 //
+// 管理员权限：普通权限的进程在管理员窗口（Clash Party、任务管理器等）位于前台时收不到任何键鼠输入（UIPI），
+// 会唤不醒。所以总是以管理员身份运行：优先用 --install 注册的计划任务提权（不弹 UAC），没有就弹 UAC。
+//
 // 编译（系统自带 .NET Framework 编译器）：
 //   C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe /nologo /target:winexe /out:ScreenOff.exe /r:System.Management.dll ScreenOff.cs
 //
@@ -20,13 +23,20 @@
 //   --overlay       强制用黑窗口模式
 //   --no-dim        黑窗口模式下不调亮度
 //   --timeout N     N 秒后自动唤醒（测试用）
+//   --install       注册计划任务，以后启动不再弹 UAC（会弹一次 UAC）
+//   --uninstall     删除计划任务
 
 using System;
 using System.Collections.Generic;
+using System.ComponentModel;
+using System.Diagnostics;
 using System.Drawing;
 using System.IO;
 using System.Management;
+using System.Reflection;
 using System.Runtime.InteropServices;
+using System.Security;
+using System.Security.Principal;
 using System.Threading;
 using System.Windows.Forms;
 
@@ -667,9 +677,110 @@ namespace ScreenOff
         }
     }
 
+    // 提权：计划任务（RunLevel=HighestAvailable）由任务计划程序以管理员身份启动，普通权限进程可以直接运行它而不弹 UAC
+    static class Elevation
+    {
+        const string TaskName = "ScreenOff";
+        public const string ElevatedFlag = "--elevated"; // 标记“已经尝试过提权”，防止非管理员账户反复重启自己
+
+        public static bool IsElevated()
+        {
+            using (WindowsIdentity id = WindowsIdentity.GetCurrent())
+                return new WindowsPrincipal(id).IsInRole(WindowsBuiltInRole.Administrator);
+        }
+
+        // 交给管理员实例：先走计划任务，没有就弹 UAC。返回 false 表示没能提权（UAC 被取消）
+        public static bool Relaunch(string[] args)
+        {
+            return RunTask(string.Join(" ", args)) || RunAs(args);
+        }
+
+        public static bool RunAs(string[] args)
+        {
+            try
+            {
+                ProcessStartInfo psi = new ProcessStartInfo(Application.ExecutablePath, ElevatedFlag + " " + string.Join(" ", args));
+                psi.UseShellExecute = true;
+                psi.Verb = "runas";
+                Process.Start(psi);
+                return true;
+            }
+            catch (Win32Exception) { return false; }
+        }
+
+        static bool RunTask(string args)
+        {
+            try
+            {
+                object task = Call(RootFolder(), "GetTask", TaskName);
+                // 任务指向的不是当前这个 exe（移动过位置）就不用，免得启动旧版本
+                string xml = (string)task.GetType().InvokeMember("Xml", BindingFlags.GetProperty, null, task, null);
+                if (xml.IndexOf(SecurityElement.Escape(Application.ExecutablePath), StringComparison.OrdinalIgnoreCase) < 0) return false;
+                Call(task, "Run", args); // 填进任务参数里的 $(Arg0)
+                return true;
+            }
+            catch (Exception) { return false; }
+        }
+
+        // 返回 null 表示成功，否则是错误信息
+        public static string Install()
+        {
+            string exe = Application.ExecutablePath;
+            string xml =
+                "<Task version=\"1.2\" xmlns=\"http://schemas.microsoft.com/windows/2004/02/mit/task\">" +
+                "<RegistrationInfo><Description>以管理员身份启动 ScreenOff，不弹 UAC</Description></RegistrationInfo>" +
+                "<Principals><Principal id=\"Author\">" +
+                "<UserId>" + SecurityElement.Escape(WindowsIdentity.GetCurrent().Name) + "</UserId>" +
+                "<LogonType>InteractiveToken</LogonType><RunLevel>HighestAvailable</RunLevel>" +
+                "</Principal></Principals>" +
+                // 默认设置会在用电池时不启动、运行 3 天后结束、以低于正常的优先级运行，都要改掉
+                "<Settings><MultipleInstancesPolicy>Parallel</MultipleInstancesPolicy>" +
+                "<DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries><StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>" +
+                "<ExecutionTimeLimit>PT0S</ExecutionTimeLimit><Priority>4</Priority></Settings>" +
+                "<Actions Context=\"Author\"><Exec>" +
+                "<Command>" + SecurityElement.Escape(exe) + "</Command>" +
+                "<Arguments>" + ElevatedFlag + " $(Arg0)</Arguments>" +
+                "<WorkingDirectory>" + SecurityElement.Escape(Path.GetDirectoryName(exe)) + "</WorkingDirectory>" +
+                "</Exec></Actions></Task>";
+            try
+            {
+                Call(RootFolder(), "RegisterTask", TaskName, xml, 6, null, null, 3, null); // CREATE_OR_UPDATE, LOGON_INTERACTIVE_TOKEN
+                return null;
+            }
+            catch (Exception e) { return Unwrap(e); }
+        }
+
+        public static string Uninstall()
+        {
+            try
+            {
+                Call(RootFolder(), "DeleteTask", TaskName, 0);
+                return null;
+            }
+            catch (Exception e) { return Unwrap(e); }
+        }
+
+        static object RootFolder()
+        {
+            object service = Activator.CreateInstance(Type.GetTypeFromProgID("Schedule.Service"));
+            Call(service, "Connect");
+            return Call(service, "GetFolder", "\\");
+        }
+
+        static object Call(object o, string method, params object[] args)
+        {
+            return o.GetType().InvokeMember(method, BindingFlags.InvokeMethod, null, o, args);
+        }
+
+        static string Unwrap(Exception e)
+        {
+            return (e is TargetInvocationException && e.InnerException != null ? e.InnerException : e).Message;
+        }
+    }
+
     static class Program
     {
-        const int ArmDelayMs = 1200;      // 进入息屏后这段时间内不响应输入（避免启动时的点击/松开快捷键立刻唤醒）
+        const int ArmDelayMs = 1200;     // 进入息屏后这段时间内不响应输入（避免启动时的点击/松开快捷键立刻唤醒）
         const int MoveThreshold = 20;     // 物理鼠标/触摸板累计移动超过这个量才唤醒，防止桌面轻微震动误触
 
         static readonly List<OverlayForm> forms = new List<OverlayForm>();
@@ -693,7 +804,7 @@ namespace ScreenOff
         [STAThread]
         static int Main(string[] args)
         {
-            bool dim = true, forceOverlay = false;
+            bool dim = true, forceOverlay = false, install = false, uninstall = false, triedElevation = false;
             int timeoutSec = 0;
             for (int i = 0; i < args.Length; i++)
             {
@@ -701,7 +812,28 @@ namespace ScreenOff
                 if (a == "--no-dim") dim = false;
                 else if (a == "--overlay") forceOverlay = true;
                 else if (a == "--timeout" && i + 1 < args.Length) int.TryParse(args[++i], out timeoutSec);
+                else if (a == "--install") install = true;
+                else if (a == "--uninstall") uninstall = true;
+                else if (a == Elevation.ElevatedFlag) triedElevation = true;
             }
+
+            bool elevated = Elevation.IsElevated();
+            if (install || uninstall)
+            {
+                if (!elevated)
+                {
+                    if (triedElevation) MessageBox.Show("需要管理员权限。", "ScreenOff");
+                    else Elevation.RunAs(args);
+                    return 0;
+                }
+                string error = install ? Elevation.Install() : Elevation.Uninstall();
+                MessageBox.Show(error != null ? "失败：" + error
+                    : install ? "已安装计划任务，以后启动 ScreenOff 不再弹 UAC。" : "已删除计划任务。", "ScreenOff");
+                return 0;
+            }
+
+            // 普通权限启动时交给管理员实例；提权失败（UAC 被取消）才以普通权限继续
+            if (!elevated && !triedElevation && Elevation.Relaunch(args)) return 0;
 
             bool createdNew;
             using (Mutex mutex = new Mutex(true, "Local\\ScreenOff_SingleInstance", out createdNew))
@@ -740,7 +872,8 @@ namespace ScreenOff
             invoker.CreateControl();
 
             if (!forceOverlay) virtualScreen = VirtualScreen.TryStart();
-            Log(virtualScreen != null ? "开始：虚拟屏模式" : "开始：黑窗口模式");
+            Log((virtualScreen != null ? "开始：虚拟屏模式" : "开始：黑窗口模式")
+                + (Elevation.IsElevated() ? "" : "（未提权：管理员窗口在前台时收不到键鼠，可能唤不醒）"));
 
             if (virtualScreen == null)
             {
