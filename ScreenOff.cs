@@ -11,17 +11,24 @@
 // 唤醒：只认真实键盘 / 鼠标 / 触摸板。程序注入的输入（脚本、Moonlight/Sunshine），以及远程软件的虚拟键鼠
 // （UU 远程的 UUYCInput 走 VHF 虚拟 HID、触屏模式软键盘走 Microsoft Keyboard RID 伪设备、飞智等 ROOT 下的虚拟设备）都不会唤醒。
 // 唤醒用的那一下按键/点击会照常传给前台程序，用鼠标或触摸板滑一下唤醒最稳妥。
+// 息屏时再运行一次 ScreenOff 也会唤醒（远程时用）。--wake-keys 可以改成只有按住指定组合键才唤醒。
 // 每次唤醒原因记在 %TEMP%\ScreenOff.log。
 //
 // 管理员权限：普通权限的进程在管理员窗口（Clash Party、任务管理器等）位于前台时收不到任何键鼠输入（UIPI），
 // 会唤不醒。所以总是以管理员身份运行：优先用 --install 注册的计划任务提权（不弹 UAC），没有就弹 UAC。
 //
-// 编译（系统自带 .NET Framework 编译器）：
-//   C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe /nologo /target:winexe /out:ScreenOff.exe /r:System.Management.dll ScreenOff.cs
+// 编译：运行 build.cmd（用系统自带的 .NET Framework 编译器）
+//
+// 不带参数运行时打开设置窗口（正在息屏时则是唤醒）。
 //
 // 参数：
+//   --off           直接息屏，不打开窗口
 //   --overlay       强制用黑窗口模式
 //   --no-dim        黑窗口模式下不调亮度
+//   --wake          只唤醒：正在息屏就唤醒，没在息屏就什么也不做
+//   --wake-keys K   只有真实键盘同时按住组合键 K 才唤醒，如 ctrl+alt、ctrl+shift+f12；any 表示任何输入都唤醒。不写就用窗口里保存的设置
+//   --block-keyboard [on|off]  只用组合键唤醒时，息屏期间屏蔽本机键盘。不写就用窗口里保存的设置
+//   --idle N        空闲 N 分钟自动息屏：常驻托盘、登录时自动启动。--idle off 关闭；只写 --idle 是启动常驻程序本身
 //   --timeout N     N 秒后自动唤醒（测试用）
 //   --install       注册计划任务，以后启动不再弹 UAC（会弹一次 UAC）
 //   --uninstall     删除计划任务
@@ -36,9 +43,11 @@ using System.Management;
 using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Security;
+using System.Security.AccessControl;
 using System.Security.Principal;
 using System.Threading;
 using System.Windows.Forms;
+using Microsoft.Win32;
 
 namespace ScreenOff
 {
@@ -46,7 +55,10 @@ namespace ScreenOff
     {
         public delegate IntPtr HookProc(int nCode, IntPtr wParam, IntPtr lParam);
 
+        public const int WH_KEYBOARD_LL = 13;
         public const int WH_MOUSE_LL = 14;
+        public const uint LLKHF_INJECTED = 0x10;
+        public const uint LLKHF_UP = 0x80;
         public const uint LLMHF_INJECTED = 0x01;
         public const uint LLMHF_LOWER_IL_INJECTED = 0x02;
 
@@ -98,6 +110,9 @@ namespace ScreenOff
         public struct POINT { public int X; public int Y; }
 
         [StructLayout(LayoutKind.Sequential)]
+        struct XINPUT_STATE { public uint Packet; public ushort Buttons; public byte LeftTrigger, RightTrigger; public short LX, LY, RX, RY; }
+
+        [StructLayout(LayoutKind.Sequential)]
         public struct RAWINPUTDEVICE { public ushort usUsagePage; public ushort usUsage; public uint dwFlags; public IntPtr hwndTarget; }
 
         [StructLayout(LayoutKind.Sequential)]
@@ -132,6 +147,20 @@ namespace ScreenOff
         public static extern uint GetRawInputDeviceInfo(IntPtr hDevice, uint command, IntPtr data, ref uint size);
         [DllImport("kernel32.dll")]
         public static extern uint SetThreadExecutionState(uint esFlags);
+        [DllImport("powrprof.dll")]
+        static extern uint PowerGetActiveScheme(IntPtr root, out IntPtr scheme);
+        [DllImport("powrprof.dll")]
+        static extern uint PowerReadACValueIndex(IntPtr root, IntPtr scheme, ref Guid subGroup, ref Guid setting, out uint value);
+        [DllImport("kernel32.dll")]
+        static extern IntPtr LocalFree(IntPtr p);
+        [DllImport("powrprof.dll")]
+        static extern uint CallNtPowerInformation(int level, IntPtr input, uint inputSize, out uint output, uint outputSize);
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        public static extern IntPtr SendMessage(IntPtr hWnd, int msg, IntPtr wParam, string lParam);
+        [DllImport("user32.dll")]
+        static extern bool SystemParametersInfo(uint action, uint param, ref int value, uint flags);
+        [DllImport("xinput1_4.dll")]
+        static extern uint XInputGetState(uint index, out XINPUT_STATE state);
         [DllImport("user32.dll")]
         public static extern bool SetProcessDpiAwarenessContext(IntPtr value);
         [DllImport("user32.dll")]
@@ -184,6 +213,53 @@ namespace ScreenOff
         public static extern IntPtr CreateEvent(IntPtr sa, bool manualReset, bool initialState, string name);
         [DllImport("kernel32.dll")]
         public static extern bool CloseHandle(IntPtr h);
+
+        // 插电时空闲多少分钟后 Windows 会关屏，0 表示不会
+        public static int DisplayOffMinutes()
+        {
+            Guid video = new Guid("7516b95f-f776-4464-8c53-06167f40cc99"), displayOff = new Guid("3c0bc021-c8a8-4e07-a973-6b14cbcb2b7e");
+            IntPtr scheme;
+            uint seconds;
+            if (PowerGetActiveScheme(IntPtr.Zero, out scheme) != 0) return 0;
+            if (PowerReadACValueIndex(IntPtr.Zero, scheme, ref video, ref displayOff, out seconds) != 0) seconds = 0;
+            LocalFree(scheme);
+            return (int)(seconds / 60);
+        }
+
+        // 屏保的等待分钟数，0 表示没开。屏保选了“无”，但还勾着“在恢复时显示登录屏幕”的话，到时间照样会锁屏，这时 locksOnly 为 true
+        public static int ScreenSaverMinutes(out bool locksOnly)
+        {
+            int active = 0, seconds = 0, secure = 0;
+            locksOnly = false;
+            if (!SystemParametersInfo(0x10, 0, ref active, 0) || active == 0) return 0; // SPI_GETSCREENSAVEACTIVE
+            if (!SystemParametersInfo(0x0E, 0, ref seconds, 0)) return 0; // SPI_GETSCREENSAVETIMEOUT
+            if (string.IsNullOrEmpty(Registry.GetValue(@"HKEY_CURRENT_USER\Control Panel\Desktop", "SCRNSAVE.EXE", null) as string))
+            {
+                if (!SystemParametersInfo(0x76, 0, ref secure, 0) || secure == 0) return 0; // SPI_GETSCREENSAVESECURE
+                locksOnly = true;
+            }
+            return seconds / 60;
+        }
+
+        // 有没有程序在要求系统保持亮屏
+        public static bool DisplayRequested()
+        {
+            uint state;
+            return CallNtPowerInformation(16, IntPtr.Zero, 0, out state, 4) == 0 && (state & ES_DISPLAY_REQUIRED) != 0; // SystemExecutionState
+        }
+
+        // 有没有手柄正按着键或推着摇杆。不看状态有没有变化：摇杆静止时读数也会轻微抖动
+        public static bool GamepadActive()
+        {
+            for (uint i = 0; i < 4; i++)
+            {
+                XINPUT_STATE s;
+                if (XInputGetState(i, out s) != 0) continue;
+                if (s.Buttons != 0 || s.LeftTrigger > 30 || s.RightTrigger > 30
+                    || Math.Abs((int)s.LX) > 8000 || Math.Abs((int)s.LY) > 8000 || Math.Abs((int)s.RX) > 9000 || Math.Abs((int)s.RY) > 9000) return true;
+            }
+            return false;
+        }
 
         public static IntPtr AllocZeroed(int size)
         {
@@ -533,18 +609,19 @@ namespace ScreenOff
             }
             if (gdi == null) return;
 
-            Native.DEVMODE cur = NewDevMode();
-            if (Native.EnumDisplaySettings(gdi, Native.ENUM_CURRENT_SETTINGS, ref cur)
-                && cur.dmPelsWidth == width && cur.dmPelsHeight == height) return;
-
             int bestHz = 0;
             Native.DEVMODE dm = NewDevMode();
             for (int m = 0; Native.EnumDisplaySettings(gdi, m, ref dm); m++)
             {
                 if (dm.dmPelsWidth != width || dm.dmPelsHeight != height) continue;
-                if (dm.dmDisplayFrequency <= hz && dm.dmDisplayFrequency > bestHz) bestHz = dm.dmDisplayFrequency;
+                // 放宽 1Hz：59.94Hz 的内屏可能报成 59，要能匹配到虚拟屏的 60
+                if (dm.dmDisplayFrequency <= hz + 1 && dm.dmDisplayFrequency > bestHz) bestHz = dm.dmDisplayFrequency;
             }
             if (bestHz == 0) return;
+
+            Native.DEVMODE cur = NewDevMode();
+            if (Native.EnumDisplaySettings(gdi, Native.ENUM_CURRENT_SETTINGS, ref cur)
+                && cur.dmPelsWidth == width && cur.dmPelsHeight == height && cur.dmDisplayFrequency == bestHz) return;
 
             Native.DEVMODE target = NewDevMode();
             target.dmPelsWidth = width;
@@ -692,30 +769,42 @@ namespace ScreenOff
         // 交给管理员实例：先走计划任务，没有就弹 UAC。返回 false 表示没能提权（UAC 被取消）
         public static bool Relaunch(string[] args)
         {
-            return RunTask(string.Join(" ", args)) || RunAs(args);
+            return RunTask(string.Join(" ", args)) || RunAs(args) != null;
         }
 
-        public static bool RunAs(string[] args)
+        // 返回 null 表示 UAC 被取消
+        public static Process RunAs(string[] args)
         {
             try
             {
                 ProcessStartInfo psi = new ProcessStartInfo(Application.ExecutablePath, ElevatedFlag + " " + string.Join(" ", args));
                 psi.UseShellExecute = true;
                 psi.Verb = "runas";
-                Process.Start(psi);
-                return true;
+                return Process.Start(psi);
             }
-            catch (Win32Exception) { return false; }
+            catch (Win32Exception) { return null; }
+        }
+
+        public static bool IsInstalled()
+        {
+            try { return FindTask() != null; }
+            catch (Exception) { return false; }
+        }
+
+        // 没有任务时抛异常；任务指向的不是当前这个 exe（移动过位置）返回 null，免得启动旧版本
+        static object FindTask()
+        {
+            object task = Call(RootFolder(), "GetTask", TaskName);
+            string xml = (string)task.GetType().InvokeMember("Xml", BindingFlags.GetProperty, null, task, null);
+            return xml.IndexOf(SecurityElement.Escape(Application.ExecutablePath), StringComparison.OrdinalIgnoreCase) >= 0 ? task : null;
         }
 
         static bool RunTask(string args)
         {
             try
             {
-                object task = Call(RootFolder(), "GetTask", TaskName);
-                // 任务指向的不是当前这个 exe（移动过位置）就不用，免得启动旧版本
-                string xml = (string)task.GetType().InvokeMember("Xml", BindingFlags.GetProperty, null, task, null);
-                if (xml.IndexOf(SecurityElement.Escape(Application.ExecutablePath), StringComparison.OrdinalIgnoreCase) < 0) return false;
+                object task = FindTask();
+                if (task == null) return false;
                 Call(task, "Run", args); // 填进任务参数里的 $(Arg0)
                 return true;
             }
@@ -778,10 +867,817 @@ namespace ScreenOff
         }
     }
 
+    // 窗口里保存的设置。命令行参数优先于这里
+    static class Settings
+    {
+        public const string WakeAny = "any";
+        const string Key = @"HKEY_CURRENT_USER\Software\ScreenOff";
+
+        // "any" 或组合键，如 "ctrl+alt"
+        public static string WakeKeys
+        {
+            get { return Registry.GetValue(Key, "WakeKeys", null) as string ?? WakeAny; }
+            set { Registry.SetValue(Key, "WakeKeys", value); }
+        }
+
+        public static bool BlockKeyboard
+        {
+            get { return Convert.ToInt32(Registry.GetValue(Key, "BlockKeyboard", null) ?? 0) != 0; }
+            set { Registry.SetValue(Key, "BlockKeyboard", value ? 1 : 0); }
+        }
+
+        public static int IdleMinutes
+        {
+            get { return Convert.ToInt32(Registry.GetValue(Key, "IdleMinutes", null) ?? 15); }
+            set { Registry.SetValue(Key, "IdleMinutes", value); }
+        }
+
+        // 这些程序要求屏幕常亮时不理会，存成用逗号隔开的一串。默认忽略 UU 远程，它连接时会一直要求亮屏
+        public static List<string> IdleIgnore
+        {
+            get { return SplitNames(Registry.GetValue(Key, "IdleIgnore", null) as string ?? "GameViewer, GameViewerServer"); }
+            set { Registry.SetValue(Key, "IdleIgnore", string.Join(", ", value.ToArray())); }
+        }
+
+        public static List<string> SplitNames(string text)
+        {
+            List<string> names = new List<string>();
+            foreach (string item in text.Split(',', '，', ';', '；'))
+                if (item.Trim() != "") names.Add(item.Trim());
+            return names;
+        }
+
+        // 上次被真实键盘唤醒的时间
+        public static DateTime LastKeyWake
+        {
+            get { return DateTime.FromBinary(Convert.ToInt64(Registry.GetValue(Key, "LastKeyWake", null) ?? 0L)); }
+            set { Registry.SetValue(Key, "LastKeyWake", value.ToBinary(), RegistryValueKind.QWord); }
+        }
+    }
+
+    // 息屏快捷键：开始菜单里一个带快捷键的快捷方式，由资源管理器响应，不需要程序常驻
+    static class OffShortcut
+    {
+        // 文件名用英文：WScript.Shell 在非中文系统上存不了中文文件名
+        static readonly string path = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Programs), "ScreenOff Now.lnk");
+
+        // 没设置，或者指向别的位置的 exe（移动过位置），返回空字符串
+        public static string Hotkey
+        {
+            get
+            {
+                if (!File.Exists(path)) return "";
+                dynamic link = Open();
+                if (!string.Equals((string)link.TargetPath, Application.ExecutablePath, StringComparison.OrdinalIgnoreCase)) return "";
+                return KeyBox.Normalize(((string)link.Hotkey).ToLowerInvariant().Split('+'));
+            }
+            set
+            {
+                if (value == "") { File.Delete(path); return; }
+                dynamic link = Open();
+                link.TargetPath = Application.ExecutablePath;
+                link.Arguments = "--off " + Program.HotkeyFlag;
+                link.WorkingDirectory = Path.GetDirectoryName(Application.ExecutablePath);
+                link.Hotkey = value;
+                link.Save();
+            }
+        }
+
+        static dynamic Open()
+        {
+            dynamic shell = Activator.CreateInstance(Type.GetTypeFromProgID("WScript.Shell"));
+            return shell.CreateShortcut(path);
+        }
+    }
+
+    // 自动息屏：常驻托盘，真实键鼠空闲够久就启动一个息屏进程。两个进程分开，息屏进程出问题不影响这里
+    sealed class IdleWatcher : ApplicationContext
+    {
+        const string RunKeyPath = @"Software\Microsoft\Windows\CurrentVersion\Run";
+        const string RunValue = "ScreenOff";
+        const int TickMs = 5000;
+        const int RelistenSeconds = 10;  // 收到真实输入后停听这么久，有人用电脑时几乎不占 CPU
+        const int RequesterCacheSeconds = 60;
+
+        readonly NotifyIcon tray = new NotifyIcon();
+        readonly ToolStripMenuItem pause = new ToolStripMenuItem("暂停自动息屏");
+        readonly Control invoker = new Control();
+        DateTime lastInput = DateTime.UtcNow, lastTick = DateTime.UtcNow, requestersRead;
+        List<string> requesters; // 正在要求亮屏的程序，null 表示没有
+        string loggedRequesters = "";
+        bool listening, locked;
+        Process off;
+
+        static string RunCommand { get { return "\"" + Application.ExecutablePath + "\" --idle"; } }
+
+        // 开关就是登录启动项本身，常驻程序发现它没了就退出
+        public static bool Enabled
+        {
+            get
+            {
+                using (RegistryKey key = Registry.CurrentUser.OpenSubKey(RunKeyPath))
+                    return key != null && string.Equals(key.GetValue(RunValue) as string, RunCommand, StringComparison.OrdinalIgnoreCase);
+            }
+        }
+
+        public static void SetEnabled(bool on)
+        {
+            using (RegistryKey key = Registry.CurrentUser.CreateSubKey(RunKeyPath))
+            {
+                if (on) key.SetValue(RunValue, RunCommand);
+                else key.DeleteValue(RunValue, false);
+            }
+            if (on) Start();
+        }
+
+        // 已经在运行的话，新的那个会自己退出
+        public static void Start()
+        {
+            Process.Start(Application.ExecutablePath, "--idle");
+        }
+
+        public static void Run()
+        {
+            bool createdNew;
+            using (Mutex mutex = new Mutex(true, "Local\\ScreenOff_Idle", out createdNew))
+            {
+                if (!createdNew) return;
+                Program.Watching = true;
+                Native.SetProcessDPIAware();
+                Application.EnableVisualStyles();
+                Application.SetUnhandledExceptionMode(UnhandledExceptionMode.CatchException);
+                Application.ThreadException += delegate(object s, ThreadExceptionEventArgs e) { Program.Log("自动息屏出错：" + e.Exception.Message); };
+                using (IdleWatcher watcher = new IdleWatcher()) Application.Run(watcher);
+                Program.Unhook();
+            }
+        }
+
+        IdleWatcher()
+        {
+            invoker.CreateControl();
+            SystemEvents.SessionSwitch += delegate(object s, SessionSwitchEventArgs e)
+            {
+                if (e.Reason == SessionSwitchReason.SessionLock) locked = true;
+                else if (e.Reason == SessionSwitchReason.SessionUnlock) locked = false;
+            };
+
+            ContextMenuStrip menu = new ContextMenuStrip();
+            menu.Items.Add("打开设置", null, delegate { OpenSettings(); });
+            menu.Items.Add("立即息屏", null, delegate { TurnOff(); });
+            pause.CheckOnClick = true;
+            menu.Items.Add(pause);
+            menu.Items.Add(new ToolStripSeparator());
+            menu.Items.Add("退出（打开设置或重新登录时再启动）", null, delegate { ExitThread(); });
+            tray.ContextMenuStrip = menu;
+            tray.DoubleClick += delegate { OpenSettings(); };
+            tray.Icon = Program.LoadIcon(SystemInformation.SmallIconSize);
+            tray.Visible = true;
+
+            System.Windows.Forms.Timer timer = new System.Windows.Forms.Timer();
+            timer.Interval = TickMs;
+            timer.Tick += delegate { Tick(); };
+            timer.Start();
+            Tick();
+        }
+
+        protected override void ExitThreadCore()
+        {
+            tray.Visible = false; // 不然图标会残留到鼠标划过
+            base.ExitThreadCore();
+        }
+
+        void Tick()
+        {
+            if (!Enabled) { ExitThread(); return; }
+
+            DateTime now = DateTime.UtcNow;
+            if ((now - lastTick).TotalSeconds > 6 * TickMs / 1000) lastInput = now; // 刚从睡眠醒来，睡着的时间不算空闲
+            lastTick = now;
+
+            int minutes = Settings.IdleMinutes;
+            string hold = HoldReason();
+            if (hold != null)
+            {
+                lastInput = now;
+                StopListening();
+            }
+            else if (!listening && (now - lastInput).TotalSeconds >= RelistenSeconds)
+            {
+                listening = true;
+                Program.StartListening(OnRealInput);
+            }
+            string text = "ScreenOff：" + (hold ?? "空闲 " + minutes + " 分钟后息屏");
+            tray.Text = text.Length > 63 ? text.Substring(0, 63) : text; // NotifyIcon 的上限
+
+            if ((now - lastInput).TotalMinutes < minutes) return;
+            Program.Log("空闲 " + minutes + " 分钟，自动息屏");
+            lastInput = now;
+            StopListening();
+            TurnOff();
+        }
+
+        // 现在不该息屏的原因，null 表示可以计时
+        string HoldReason()
+        {
+            if (pause.Checked) return "已暂停自动息屏";
+            if (off != null && !off.HasExited || Program.IsScreenOff()) return "正在息屏";
+            // 用电池时交给 Windows 按原设置关屏、睡眠，免得把电池耗光
+            if (SystemInformation.PowerStatus.PowerLineStatus == PowerLineStatus.Offline) return "用电池时不自动息屏";
+            if (locked) return "锁屏时不自动息屏"; // 锁屏时收不到键鼠，息屏后会唤不醒
+            if (Native.GamepadActive()) return "正在用手柄";
+
+            if (!Native.DisplayRequested())
+            {
+                requesters = null;
+                return null;
+            }
+            if (requesters == null || (DateTime.UtcNow - requestersRead).TotalSeconds > RequesterCacheSeconds)
+            {
+                requesters = DisplayRequesters();
+                requestersRead = DateTime.UtcNow;
+                string all = string.Join(", ", requesters.ToArray());
+                if (all != loggedRequesters) Program.Log("正在要求亮屏的程序：" + all);
+                loggedRequesters = all;
+            }
+            if (requesters.Count == 0) return "有程序要求亮屏";
+            foreach (string name in requesters)
+                if (!IsIgnored(name, Settings.IdleIgnore)) return name + " 要求亮屏";
+            return null;
+        }
+
+        void OnRealInput(string reason, string source, bool keyboard)
+        {
+            if (!listening) return;
+            lastInput = DateTime.UtcNow;
+            // 正在原始输入窗口的消息处理里，不能当场销毁它
+            invoker.BeginInvoke(new MethodInvoker(StopListening));
+        }
+
+        void StopListening()
+        {
+            if (!listening) return;
+            listening = false;
+            Program.Unhook();
+        }
+
+        void TurnOff()
+        {
+            // 本进程已经是管理员，子进程不用再提权
+            off = Process.Start(Application.ExecutablePath, "--off " + Elevation.ElevatedFlag);
+        }
+
+        static void OpenSettings()
+        {
+            Process.Start("explorer.exe", "\"" + Application.ExecutablePath + "\""); // 让资源管理器启动，设置窗口就是普通权限
+        }
+
+        public static bool IsIgnored(string name, List<string> ignored)
+        {
+            foreach (string item in ignored)
+                if (string.Equals(WithoutExe(item), WithoutExe(name), StringComparison.OrdinalIgnoreCase)) return true;
+            return false;
+        }
+
+        static string WithoutExe(string name)
+        {
+            return name.EndsWith(".exe", StringComparison.OrdinalIgnoreCase) ? name.Substring(0, name.Length - 4) : name;
+        }
+
+        static List<string> DisplayRequesters()
+        {
+            ProcessStartInfo psi = new ProcessStartInfo(Path.Combine(Environment.SystemDirectory, "powercfg.exe"), "/requests");
+            psi.UseShellExecute = false;
+            psi.CreateNoWindow = true;
+            psi.RedirectStandardOutput = true;
+            using (Process p = Process.Start(psi)) return ParseRequests(p.StandardOutput.ReadToEnd());
+        }
+
+        // powercfg /requests 的输出按 "DISPLAY:"、"SYSTEM:" 等分段，每项形如 "[PROCESS] \Device\HarddiskVolume3\...\chrome.exe"，下一行是说明
+        static List<string> ParseRequests(string output)
+        {
+            List<string> names = new List<string>();
+            bool inDisplay = false;
+            foreach (string raw in output.Split('\n'))
+            {
+                string line = raw.Trim();
+                int end = line.IndexOf(']');
+                if (line.StartsWith("[") && end > 0)
+                {
+                    string name = line.Substring(end + 1).Trim();
+                    if (line.StartsWith("[PROCESS]")) name = name.Substring(name.LastIndexOf('\\') + 1);
+                    if (inDisplay && !names.Contains(name)) names.Add(name);
+                }
+                else if (line.EndsWith(":") && line == line.ToUpperInvariant()) inDisplay = line == "DISPLAY:";
+            }
+            return names;
+        }
+    }
+
+    // 按下什么组合键就填什么的输入框，全部松开时算输入完成
+    sealed class KeyBox : TextBox
+    {
+        static readonly string[] Modifiers = { "ctrl", "alt", "shift" };
+
+        readonly HashSet<string> held = new HashSet<string>();
+        readonly List<string> typed = new List<string>();
+        string value = "";
+
+        public string Prompt = "按下组合键"; // 点进来时显示
+
+        public event Action<string> Entered; // 参数如 "ctrl+alt+b"，按 Delete / Backspace 时为空字符串
+
+        public KeyBox()
+        {
+            ReadOnly = true;
+            BackColor = SystemColors.Window;
+            ShortcutsEnabled = false;
+            ImeMode = ImeMode.Disable; // 中文输入法会把按键变成 ProcessKey
+        }
+
+        public string Value
+        {
+            get { return value; }
+            set { this.value = value; ShowKeys(value); }
+        }
+
+        // 去掉空项，按 Ctrl、Alt、Shift、其他键的顺序拼起来
+        public static string Normalize(IEnumerable<string> names)
+        {
+            List<string> all = new List<string>(names), ordered = new List<string>();
+            foreach (string m in Modifiers) if (all.Contains(m)) ordered.Add(m);
+            foreach (string n in all) if (n != "" && !ordered.Contains(n)) ordered.Add(n);
+            return string.Join("+", ordered.ToArray());
+        }
+
+        // 能直接设成快捷方式的快捷键：至少两个修饰键，加一个普通键
+        public static bool IsHotkey(string keys)
+        {
+            int modifiers = 0, others = 0;
+            foreach (string n in keys.Split('+'))
+                if (Array.IndexOf(Modifiers, n) >= 0) modifiers++; else others++;
+            return modifiers >= 2 && others == 1;
+        }
+
+        void ShowKeys(string keys)
+        {
+            string[] names = keys.Split('+');
+            for (int i = 0; i < names.Length; i++)
+                if (names[i] != "") names[i] = char.ToUpperInvariant(names[i][0]) + names[i].Substring(1);
+            Text = keys == "" ? "未设置" : string.Join(" + ", names);
+        }
+
+        static string NameOf(Keys key)
+        {
+            if (key == Keys.ControlKey) return "ctrl";
+            if (key == Keys.Menu) return "alt";
+            if (key == Keys.ShiftKey) return "shift";
+            if (key >= Keys.A && key <= Keys.Z) return key.ToString().ToLowerInvariant();
+            if (key >= Keys.D0 && key <= Keys.D9) return ((char)key).ToString();
+            if (key >= Keys.F1 && key <= Keys.F12) return key.ToString().ToLowerInvariant();
+            return null;
+        }
+
+        protected override bool ProcessCmdKey(ref Message msg, Keys keyData)
+        {
+            Keys key = keyData & Keys.KeyCode;
+            if (held.Count == 0 && (key == Keys.Delete || key == Keys.Back))
+            {
+                if (Entered != null) Entered("");
+                return true;
+            }
+            string name = NameOf(key);
+            if (name == null) return base.ProcessCmdKey(ref msg, keyData); // Tab 等照常处理
+            if (held.Add(name))
+            {
+                typed.Add(name);
+                ShowKeys(Normalize(typed));
+            }
+            return true;
+        }
+
+        protected override void OnKeyUp(KeyEventArgs e)
+        {
+            string name = NameOf(e.KeyCode);
+            if (name != null)
+            {
+                e.Handled = true; // 不然单独松开 Alt 会激活窗口菜单
+                if (held.Remove(name) && held.Count == 0)
+                {
+                    string keys = Normalize(typed);
+                    typed.Clear();
+                    ShowKeys(value);
+                    if (Entered != null) Entered(keys);
+                }
+            }
+            base.OnKeyUp(e);
+        }
+
+        protected override void OnGotFocus(EventArgs e)
+        {
+            Text = Prompt;
+            base.OnGotFocus(e);
+        }
+
+        protected override void OnLostFocus(EventArgs e)
+        {
+            // 没按完就切走了：恢复原值
+            held.Clear();
+            typed.Clear();
+            ShowKeys(value);
+            base.OnLostFocus(e);
+        }
+    }
+
+    // 忽略名单窗口：一行一个程序，改动立即保存
+    sealed class IgnoreForm : Form
+    {
+        const int CB_SETCUEBANNER = 0x1703;
+        static readonly string[] NotOffered = { "ScreenOff", "explorer", "svchost", "ApplicationFrameHost", "TextInputHost" }; // 有窗口，但不是用户开的程序
+
+        readonly ListBox list = new ListBox();
+        readonly ComboBox input = new ComboBox(); // 可以直接输入，也可以从正在运行的程序里选
+        readonly Button add = new Button(), remove = new Button();
+
+        public IgnoreForm()
+        {
+            SuspendLayout();
+            AutoScaleDimensions = new SizeF(96F, 96F);
+            AutoScaleMode = AutoScaleMode.Dpi;
+            Font = new Font("Microsoft YaHei UI", 9F);
+            Text = "忽略这些程序的屏幕常亮请求";
+            FormBorderStyle = FormBorderStyle.FixedDialog;
+            MaximizeBox = MinimizeBox = ShowInTaskbar = ShowIcon = false;
+            StartPosition = FormStartPosition.CenterParent;
+            AutoSize = true;
+            AutoSizeMode = AutoSizeMode.GrowAndShrink;
+
+            TableLayoutPanel table = new TableLayoutPanel();
+            table.ColumnCount = 2;
+            table.AutoSize = true;
+            table.AutoSizeMode = AutoSizeMode.GrowAndShrink;
+            table.Padding = new Padding(12);
+            Controls.Add(table);
+
+            list.IntegralHeight = false;
+            list.Size = new Size(240, 116);
+            list.Margin = new Padding(0, 0, 8, 8);
+            remove.Text = "删除";
+            remove.Size = new Size(72, 27);
+            remove.Margin = new Padding(0);
+            input.Width = 240;
+            input.Margin = new Padding(0, 1, 8, 0);
+            add.Text = "添加";
+            add.Size = new Size(72, 27);
+            add.Margin = new Padding(0);
+            Label hint = new Label();
+            hint.Text = "不要加播放器和浏览器，否则看视频时也会息屏。";
+            hint.ForeColor = SystemColors.GrayText;
+            hint.AutoSize = true;
+            hint.Margin = new Padding(0, 10, 0, 0);
+            table.Controls.Add(list, 0, 0);
+            table.Controls.Add(remove, 1, 0);
+            table.Controls.Add(input, 0, 1);
+            table.Controls.Add(add, 1, 1);
+            table.Controls.Add(hint, 0, 2);
+            table.SetColumnSpan(hint, 2);
+
+            list.Items.AddRange(Settings.IdleIgnore.ToArray());
+            remove.Enabled = false;
+            list.SelectedIndexChanged += delegate { remove.Enabled = list.SelectedIndex >= 0; };
+            list.KeyDown += delegate(object s, KeyEventArgs e) { if (e.KeyCode == Keys.Delete) RemoveSelected(); };
+            remove.Click += delegate { RemoveSelected(); };
+            input.HandleCreated += delegate { Native.SendMessage(input.Handle, CB_SETCUEBANNER, IntPtr.Zero, "选择或输入程序名"); };
+            input.DropDown += delegate { ListRunning(); };
+            add.Click += delegate { AddInput(); };
+            AcceptButton = add;
+            ActiveControl = list; // 焦点在输入框时不显示提示文字
+            ResumeLayout(true);
+        }
+
+        protected override bool ProcessDialogKey(Keys keyData)
+        {
+            if (keyData == Keys.Escape) { Close(); return true; }
+            return base.ProcessDialogKey(keyData);
+        }
+
+        List<string> Names()
+        {
+            List<string> names = new List<string>();
+            foreach (string name in list.Items) names.Add(name);
+            return names;
+        }
+
+        // 下拉框里列出有窗口的程序，已经在名单里的不列
+        void ListRunning()
+        {
+            SortedDictionary<string, bool> running = new SortedDictionary<string, bool>(StringComparer.OrdinalIgnoreCase);
+            foreach (Process p in Process.GetProcesses())
+                using (p)
+                    if (p.MainWindowHandle != IntPtr.Zero && Array.IndexOf(NotOffered, p.ProcessName) < 0 && !IdleWatcher.IsIgnored(p.ProcessName, Names()))
+                        running[p.ProcessName] = true;
+            input.Items.Clear();
+            foreach (string name in running.Keys) input.Items.Add(name);
+        }
+
+        void AddInput()
+        {
+            foreach (string name in Settings.SplitNames(input.Text))
+                if (!IdleWatcher.IsIgnored(name, Names())) list.SelectedIndex = list.Items.Add(name);
+            input.Text = "";
+            input.Focus();
+            Settings.IdleIgnore = Names();
+        }
+
+        void RemoveSelected()
+        {
+            int i = list.SelectedIndex;
+            if (i < 0) return;
+            list.Items.RemoveAt(i);
+            list.SelectedIndex = Math.Min(i, list.Items.Count - 1);
+            remove.Enabled = list.SelectedIndex >= 0;
+            Settings.IdleIgnore = Names();
+        }
+    }
+
+    // 设置窗口。改动立即保存，没有“确定”按钮；说明放在悬停提示里，用不到的行不显示
+    sealed class SettingsForm : Form
+    {
+        const int BoxWidth = 190;
+
+        readonly TableLayoutPanel table = new TableLayoutPanel();
+        readonly ToolTip tips = new ToolTip();
+        readonly CheckBox autoOff = new CheckBox();
+        readonly NumericUpDown idleMinutes = new NumericUpDown();
+        readonly Button ignoreList = new Button();
+        readonly ComboBox wakeMode = new ComboBox(); // 0：任何输入，1：只用组合键
+        readonly KeyBox wakeBox = new KeyBox();
+        readonly CheckBox blockKeyboard = new CheckBox();
+        readonly KeyBox hotkeyBox = new KeyBox();
+        readonly LinkLabel uacLink, warning;
+        string hotkeyError, windowsPage;
+        int rows;
+
+        public SettingsForm()
+        {
+            SuspendLayout();
+            AutoScaleDimensions = new SizeF(96F, 96F);
+            AutoScaleMode = AutoScaleMode.Dpi;
+            Font = new Font("Microsoft YaHei UI", 9F);
+            Text = "ScreenOff";
+            Icon = Program.LoadIcon(SystemInformation.IconSize);
+            FormBorderStyle = FormBorderStyle.FixedSingle;
+            MaximizeBox = false;
+            StartPosition = FormStartPosition.CenterScreen;
+            AutoSize = true;
+            AutoSizeMode = AutoSizeMode.GrowAndShrink;
+            tips.AutoPopDelay = 20000;
+
+            table.ColumnCount = 2;
+            table.AutoSize = true;
+            table.AutoSizeMode = AutoSizeMode.GrowAndShrink;
+            table.Padding = new Padding(16, 16, 16, 12);
+            Controls.Add(table);
+
+            Button off = new Button();
+            off.Text = "立即息屏";
+            off.Font = new Font(Font.FontFamily, 11F);
+            off.Height = 42;
+            off.Margin = new Padding(0, 0, 0, 10);
+            off.Click += delegate
+            {
+                Process.Start(Application.ExecutablePath, "--off");
+                Close();
+            };
+            AcceptButton = off;
+            AddWide(off);
+
+            AddRow("自动息屏", IdleRow(), "看视频、用手柄、用电池或锁屏时不会息屏。\n脚本和远程操作不算在用电脑。");
+            ignoreList.Height = 27;
+            ignoreList.Click += delegate
+            {
+                using (IgnoreForm form = new IgnoreForm()) form.ShowDialog(this);
+                UpdateRows();
+            };
+            AddRow("", ignoreList, "有些程序会一直要求屏幕常亮，比如挂机的游戏，这时不会自动息屏。\n加进这个名单的程序除外，它们开着也照样息屏。");
+            wakeMode.DropDownStyle = ComboBoxStyle.DropDownList;
+            wakeMode.Items.AddRange(new object[] { "动鼠标或按任意键", "只用组合键" });
+            AddRow("唤醒方式", wakeMode, "选“只用组合键”，动鼠标或按别的键都不会亮。\n忘了组合键，就再运行一次 ScreenOff，也会亮。");
+            AddRow("", wakeBox, "点一下，再按想用的组合键。");
+            blockKeyboard.Text = "屏蔽本机键盘";
+            blockKeyboard.AutoSize = true;
+            AddRow("", blockKeyboard, "息屏时别人按键盘不会影响正在运行的程序，鼠标不屏蔽。\n用 UU 键鼠模式远程时会自动暂停屏蔽。");
+            hotkeyBox.Prompt = "按下快捷键，Delete 清除";
+            AddRow("快捷键", hotkeyBox, "在任何地方按下就息屏，再按一次唤醒，远程也能用。");
+
+            warning = AddLink("", "", OpenWindowsSettings);
+            warning.ForeColor = Color.Firebrick;
+            uacLink = AddLink("每次息屏都要确认管理员权限。", "不再询问", delegate { InstallTask(delegate { }); });
+            uacLink.Visible = !Elevation.IsInstalled();
+            // 没装驱动时会自动改用黑窗口模式，屏幕看着黑但没断电，要让用户知道
+            bool hasDriver;
+            using (ParsecVdd vdd = ParsecVdd.Open()) hasDriver = vdd != null;
+            if (!hasDriver)
+                AddLink("没装虚拟显示器驱动，屏幕只变黑、不断电。", "下载驱动", delegate { Process.Start("https://builds.parsec.app/vdd/parsec-vdd-0.41.0.0.exe"); });
+
+            string saved = Settings.WakeKeys;
+            wakeBox.Value = saved == Settings.WakeAny ? "ctrl+alt" : saved;
+            wakeMode.SelectedIndex = saved == Settings.WakeAny ? 0 : 1;
+            blockKeyboard.Checked = Settings.BlockKeyboard;
+            hotkeyBox.Value = OffShortcut.Hotkey;
+            autoOff.Checked = IdleWatcher.Enabled;
+            idleMinutes.Value = Math.Max(idleMinutes.Minimum, Math.Min(idleMinutes.Maximum, Settings.IdleMinutes));
+            UpdateRows();
+            // 勾着却没在运行（从托盘退出过）就启动。没装计划任务时会弹 UAC，就不自动启动了
+            if (autoOff.Checked && Elevation.IsInstalled()) IdleWatcher.Start();
+
+            autoOff.AutoCheck = false; // 可能要先过 UAC，成功了才变
+            autoOff.Click += delegate { ToggleAutoOff(); };
+            idleMinutes.ValueChanged += delegate
+            {
+                Settings.IdleMinutes = (int)idleMinutes.Value;
+                UpdateRows();
+            };
+            wakeMode.SelectedIndexChanged += delegate { SaveWake(); };
+            wakeBox.Entered += delegate(string keys)
+            {
+                if (keys == "") { wakeMode.SelectedIndex = 0; return; }
+                wakeBox.Value = keys;
+                SaveWake();
+            };
+            blockKeyboard.CheckedChanged += delegate { Settings.BlockKeyboard = blockKeyboard.Checked; };
+            hotkeyBox.Entered += SaveHotkey;
+            Activated += delegate { UpdateRows(); }; // 可能刚去改了 Windows 的设置
+            ResumeLayout(true);
+        }
+
+        // “空闲 [15] 分钟后”
+        Control IdleRow()
+        {
+            FlowLayoutPanel row = new FlowLayoutPanel();
+            row.AutoSize = true;
+            row.AutoSizeMode = AutoSizeMode.GrowAndShrink;
+            row.WrapContents = false;
+            autoOff.Text = "空闲";
+            autoOff.AutoSize = true;
+            autoOff.Margin = new Padding(0, 3, 0, 0);
+            idleMinutes.Minimum = 1;
+            idleMinutes.Maximum = 600;
+            idleMinutes.Width = 52;
+            idleMinutes.Margin = new Padding(0, 0, 2, 0);
+            Label after = new Label();
+            after.Text = "分钟后";
+            after.AutoSize = true;
+            after.Margin = new Padding(0, 4, 0, 0);
+            row.Controls.AddRange(new Control[] { autoOff, idleMinutes, after });
+            return row;
+        }
+
+        // 左边标签，右边控件。标签记在 Tag 里，隐藏时一起隐藏
+        void AddRow(string text, Control control, string tip)
+        {
+            Label label = new Label();
+            label.Text = text;
+            label.AutoSize = true;
+            label.Anchor = AnchorStyles.Left;
+            label.Margin = new Padding(0, 5, 12, 0); // 和右边控件里的文字对齐
+            control.Anchor = AnchorStyles.Left;
+            control.Margin = new Padding(0, 5, 0, 5);
+            if (!control.AutoSize || control is TextBox) control.Width = BoxWidth;
+            control.Tag = label;
+            tips.SetToolTip(label, tip);
+            tips.SetToolTip(control, tip);
+            foreach (Control child in control.Controls) tips.SetToolTip(child, tip);
+            // 位置要写死，自动排列的话显示、隐藏某一行时会左右错位
+            table.Controls.Add(label, 0, rows);
+            table.Controls.Add(control, 1, rows++);
+        }
+
+        void AddWide(Control control)
+        {
+            control.Anchor = AnchorStyles.Left | AnchorStyles.Right;
+            table.Controls.Add(control, 0, rows++);
+            table.SetColumnSpan(control, 2);
+        }
+
+        LinkLabel AddLink(string text, string link, Action click)
+        {
+            LinkLabel l = new LinkLabel();
+            SetLink(l, text, link);
+            l.AutoSize = true;
+            l.Margin = new Padding(0, 6, 0, 0);
+            l.LinkClicked += delegate { click(); };
+            AddWide(l);
+            return l;
+        }
+
+        static void SetLink(LinkLabel l, string text, string link)
+        {
+            if (l.Text == text + link) return; // 重设会丢掉正在进行的点击，比如从别的窗口直接点过来时
+            l.Text = text + link;
+            l.LinkArea = new LinkArea(text.Length, link.Length);
+        }
+
+        static void ShowRow(Control control, bool visible)
+        {
+            control.Visible = visible;
+            ((Control)control.Tag).Visible = visible;
+        }
+
+        void UpdateRows()
+        {
+            ShowRow(ignoreList, autoOff.Checked);
+            ignoreList.Text = "忽略常亮请求的程序（" + Settings.IdleIgnore.Count + "）…";
+            ShowRow(wakeBox, wakeMode.SelectedIndex == 1);
+            ShowRow(blockKeyboard, wakeMode.SelectedIndex == 1);
+
+            bool locksOnly;
+            int saver = Native.ScreenSaverMinutes(out locksOnly), display = Native.DisplayOffMinutes();
+            bool saverFirst = saver > 0 && (display == 0 || saver <= display);
+            int windows = saverFirst ? saver : display;
+            string tip = null;
+            if (hotkeyError != null) SetLink(warning, hotkeyError, "");
+            else if (autoOff.Checked && windows > 0 && idleMinutes.Value >= windows)
+            {
+                string what = !saverFirst ? "先关屏" : locksOnly ? "自动锁屏" : "先进屏保";
+                SetLink(warning, "Windows 会在空闲 " + windows + " 分钟时" + what + "。", "去设置");
+                tip = (saverFirst && locksOnly ? "屏保选了“无”，但“在恢复时显示登录屏幕”还勾着，到时间照样会锁屏。\n取消勾选" : "把它关掉")
+                    + "，或者把上面的分钟数填小一点。";
+                windowsPage = saverFirst ? "control.exe desk.cpl,,@screensaver" : "ms-settings:powersleep";
+            }
+            else SetLink(warning, "", "");
+            tips.SetToolTip(warning, tip);
+            warning.Visible = warning.Text != "";
+        }
+
+        void OpenWindowsSettings()
+        {
+            string[] parts = windowsPage.Split(new char[] { ' ' }, 2);
+            Process.Start(parts[0], parts.Length > 1 ? parts[1] : "");
+        }
+
+        void ToggleAutoOff()
+        {
+            if (autoOff.Checked) SetAutoOff(false);
+            else if (Elevation.IsInstalled()) SetAutoOff(true);
+            // 自动息屏必须以管理员身份常驻，没有计划任务的话每次登录都会弹 UAC
+            else InstallTask(delegate { if (Elevation.IsInstalled()) SetAutoOff(true); });
+        }
+
+        void SetAutoOff(bool on)
+        {
+            IdleWatcher.SetEnabled(on);
+            autoOff.Checked = IdleWatcher.Enabled;
+            UpdateRows();
+        }
+
+        void SaveWake()
+        {
+            Settings.WakeKeys = wakeMode.SelectedIndex == 1 ? wakeBox.Value : Settings.WakeAny;
+            UpdateRows();
+        }
+
+        void SaveHotkey(string keys)
+        {
+            hotkeyError = null;
+            if (keys != "" && !KeyBox.IsHotkey(keys)) hotkeyError = "快捷键要有两个修饰键，如 Ctrl + Alt + B。";
+            else
+            {
+                try
+                {
+                    OffShortcut.Hotkey = keys;
+                    hotkeyBox.Value = keys;
+                }
+                catch (Exception e) { hotkeyError = "没保存成功：" + e.Message; }
+            }
+            UpdateRows();
+        }
+
+        // 弹一次 UAC 安装计划任务，结束后调用 done
+        void InstallTask(Action done)
+        {
+            Process p = Elevation.RunAs(new string[] { "--install" });
+            if (p == null) return;
+            uacLink.Enabled = autoOff.Enabled = false;
+            p.SynchronizingObject = this;
+            p.Exited += delegate
+            {
+                uacLink.Visible = !Elevation.IsInstalled();
+                uacLink.Enabled = autoOff.Enabled = true;
+                done();
+            };
+            p.EnableRaisingEvents = true;
+        }
+    }
+
     static class Program
     {
         const int ArmDelayMs = 1200;     // 进入息屏后这段时间内不响应输入（避免启动时的点击/松开快捷键立刻唤醒）
         const int MoveThreshold = 20;     // 物理鼠标/触摸板累计移动超过这个量才唤醒，防止桌面轻微震动误触
+        const int HotkeyGuardSeconds = 8; // 刚被键盘唤醒后这段时间内，快捷键启动的实例不息屏：在本机按息屏快捷键来唤醒时，
+                                          // 头一个键就唤醒了，而资源管理器要过 3 秒左右才启动快捷方式，不拦住会又息屏
+        const int RemotePauseMinutes = 10; // 这段时间内用过虚拟 HID 键鼠就暂停屏蔽键盘
+        const string WakeSignalName = "Local\\ScreenOff_Wake";
+        public const string HotkeyFlag = "--hotkey"; // 标记“由息屏快捷键启动”
 
         static readonly List<OverlayForm> forms = new List<OverlayForm>();
         static readonly Native.HookProc mouseProc = MouseProc; // 静态引用，防止委托被 GC
@@ -792,6 +1688,16 @@ namespace ScreenOff
         static RawInputWindow rawInput;
         static Control invoker;
         static VirtualScreen virtualScreen;
+        static EventWaitHandle wakeSignal; // 只在能响应唤醒时存在，再次启动的实例靠它判断是否正在息屏
+        static HashSet<int> wakeKeys;      // --wake-keys 指定的虚拟键码，null 表示任何真实输入都唤醒
+        static readonly HashSet<int> keysDown = new HashSet<int>(); // 真实键盘上正按着的键，只在 wakeKeys 模式下用
+        static readonly Native.HookProc keyboardProc = KeyboardProc;
+        static IntPtr keyboardHook = IntPtr.Zero;                   // 只在屏蔽本机键盘时安装
+        static DateTime lastVirtualHid = DateTime.MinValue;         // 最近一次收到虚拟 HID 键鼠（UU 远程键鼠模式）输入的时间
+        static readonly int[] ModifierKeys = { (int)Keys.ControlKey, (int)Keys.Menu, (int)Keys.ShiftKey, (int)Keys.LWin };
+        static Action<string, string, bool> onRealInput;            // 收到真实输入时调用：原因、来源、是不是键盘
+
+        public static bool Watching; // 本进程是等待空闲的常驻程序，不是息屏的那个
 
         static bool armed;
         static bool waking;
@@ -804,14 +1710,27 @@ namespace ScreenOff
         [STAThread]
         static int Main(string[] args)
         {
-            bool dim = true, forceOverlay = false, install = false, uninstall = false, triedElevation = false;
+            bool dim = true, forceOverlay = false, install = false, uninstall = false, wakeOnly = false, byHotkey = false, triedElevation = false;
             int timeoutSec = 0;
+            string wakeText = null;
+            bool? blockArg = null;
+            bool idle = false;
+            string idleText = null;
             for (int i = 0; i < args.Length; i++)
             {
                 string a = args[i].ToLowerInvariant();
                 if (a == "--no-dim") dim = false;
                 else if (a == "--overlay") forceOverlay = true;
                 else if (a == "--timeout" && i + 1 < args.Length) int.TryParse(args[++i], out timeoutSec);
+                else if (a == "--wake") wakeOnly = true;
+                else if (a == HotkeyFlag) byHotkey = true;
+                else if (a == "--wake-keys") wakeText = i + 1 < args.Length ? args[++i].ToLowerInvariant() : "";
+                else if (a == "--block-keyboard") blockArg = ReadSwitch(args, ref i);
+                else if (a == "--idle")
+                {
+                    idle = true;
+                    if (i + 1 < args.Length && !args[i + 1].StartsWith("--")) idleText = args[++i].ToLowerInvariant();
+                }
                 else if (a == "--install") install = true;
                 else if (a == "--uninstall") uninstall = true;
                 else if (a == Elevation.ElevatedFlag) triedElevation = true;
@@ -832,6 +1751,54 @@ namespace ScreenOff
                 return 0;
             }
 
+            if (idle && idleText != null)
+            {
+                int minutes = 0;
+                if (idleText != "off" && (!int.TryParse(idleText, out minutes) || minutes < 1))
+                {
+                    MessageBox.Show("--idle 后面要写分钟数，例如 --idle 15；写 off 关闭。", "ScreenOff");
+                    return 1;
+                }
+                if (minutes > 0) Settings.IdleMinutes = minutes;
+                IdleWatcher.SetEnabled(minutes > 0);
+                return 0;
+            }
+            if (idle)
+            {
+                if (!elevated && !triedElevation && Elevation.Relaunch(args)) return 0;
+                // 普通权限收不到管理员窗口里的键鼠，会把正在用电脑当成空闲
+                if (!elevated) { Log("自动息屏需要管理员权限，没有启动"); return 1; }
+                IdleWatcher.Run();
+                return 0;
+            }
+
+            // 正在息屏时再运行一次就是唤醒。放在提权之前，不用弹 UAC
+            if (SignalWake() || wakeOnly) return 0;
+            if (byHotkey && (DateTime.UtcNow - Settings.LastKeyWake).TotalSeconds < HotkeyGuardSeconds) return 0;
+
+            if (args.Length == 0)
+            {
+                Native.SetProcessDPIAware();
+                Application.EnableVisualStyles();
+                Application.Run(new SettingsForm());
+                return 0;
+            }
+
+            if (wakeText == null) wakeText = Settings.WakeKeys;
+            if (wakeText != Settings.WakeAny)
+            {
+                wakeKeys = ParseKeys(wakeText);
+                if (wakeKeys == null)
+                {
+                    // 写错了不能当作没写：用户以为别人唤不醒，实际动一下鼠标就亮
+                    MessageBox.Show("唤醒组合键“" + wakeText + "”写法不对。用 + 连接，中间不要空格，例如 ctrl+alt 或 ctrl+shift+f12。\n"
+                        + "可用的键：ctrl、alt、shift、win、字母、数字、f1 到 f12；写 any 表示任何输入都唤醒。", "ScreenOff");
+                    return 1;
+                }
+            }
+
+            bool blockKeyboard = wakeKeys != null && (blockArg ?? Settings.BlockKeyboard);
+
             // 普通权限启动时交给管理员实例；提权失败（UAC 被取消）才以普通权限继续
             if (!elevated && !triedElevation && Elevation.Relaunch(args)) return 0;
 
@@ -850,7 +1817,7 @@ namespace ScreenOff
 
                 try
                 {
-                    Run(dim, forceOverlay, timeoutSec);
+                    Run(dim, forceOverlay, blockKeyboard, timeoutSec);
                 }
                 finally
                 {
@@ -863,7 +1830,15 @@ namespace ScreenOff
             return 0;
         }
 
-        static void Run(bool dim, bool forceOverlay, int timeoutSec)
+        // --block-keyboard 这类开关：后面可以跟 on 或 off，不跟就是 on
+        static bool ReadSwitch(string[] args, ref int i)
+        {
+            string next = i + 1 < args.Length ? args[i + 1].ToLowerInvariant() : "";
+            if (next == "on" || next == "off") i++;
+            return next != "off";
+        }
+
+        static void Run(bool dim, bool forceOverlay, bool blockKeyboard, int timeoutSec)
         {
             // 阻止系统睡眠和自动关屏（关屏在 Modern Standby 机器上会进入待机、断网）
             Native.SetThreadExecutionState(Native.ES_CONTINUOUS | Native.ES_SYSTEM_REQUIRED | Native.ES_DISPLAY_REQUIRED);
@@ -901,13 +1876,17 @@ namespace ScreenOff
             }
 
             // 显示切换完成后再开始监听：钩子回调在本线程执行，线程卡住太久钩子会被系统摘掉
-            rawInput = new RawInputWindow();
-            rawInput.Input += OnRawInput;
-            mouseHook = Native.SetWindowsHookEx(Native.WH_MOUSE_LL, mouseProc, Native.GetModuleHandle(null), 0);
+            StartListening(delegate(string reason, string source, bool keyboard)
+            {
+                Log("唤醒：" + reason + "，来源 " + source);
+                if (keyboard) Settings.LastKeyWake = DateTime.UtcNow;
+                RequestWake();
+            });
+            if (blockKeyboard) keyboardHook = Native.SetWindowsHookEx(Native.WH_KEYBOARD_LL, keyboardProc, Native.GetModuleHandle(null), 0);
 
             System.Windows.Forms.Timer armTimer = new System.Windows.Forms.Timer();
             armTimer.Interval = ArmDelayMs;
-            armTimer.Tick += delegate { armTimer.Stop(); armed = true; };
+            armTimer.Tick += delegate { armTimer.Stop(); armed = true; ListenWakeSignal(); };
             armTimer.Start();
 
             if (timeoutSec > 0)
@@ -919,6 +1898,128 @@ namespace ScreenOff
             }
 
             Application.Run();
+        }
+
+        // 开始监听全局键鼠，用 Unhook 停止
+        public static void StartListening(Action<string, string, bool> handler)
+        {
+            onRealInput = handler;
+            deviceNames.Clear(); // 常驻时设备可能拔插过，句柄会被别的设备重用
+            rawInput = new RawInputWindow();
+            rawInput.Input += OnRawInput;
+            mouseHook = Native.SetWindowsHookEx(Native.WH_MOUSE_LL, mouseProc, Native.GetModuleHandle(null), 0);
+        }
+
+        // 有没有实例正在息屏
+        // 图标编译在 exe 里，见 build.cmd
+        public static Icon LoadIcon(Size size)
+        {
+            using (Stream s = Assembly.GetExecutingAssembly().GetManifestResourceStream("ScreenOff.ico")) return new Icon(s, size);
+        }
+
+        public static bool IsScreenOff()
+        {
+            try
+            {
+                EventWaitHandle.OpenExisting(WakeSignalName, EventWaitHandleRights.Synchronize).Dispose();
+                return true;
+            }
+            catch (WaitHandleCannotBeOpenedException) { return false; }
+        }
+
+        // 通知正在息屏的实例唤醒。返回 false 表示没有实例在息屏
+        static bool SignalWake()
+        {
+            try
+            {
+                using (EventWaitHandle signal = EventWaitHandle.OpenExisting(WakeSignalName, EventWaitHandleRights.Modify)) signal.Set();
+                return true;
+            }
+            catch (WaitHandleCannotBeOpenedException) { return false; }
+        }
+
+        static void ListenWakeSignal()
+        {
+            // 管理员进程创建的对象默认不让普通权限进程操作，要显式放行当前用户
+            EventWaitHandleSecurity security = new EventWaitHandleSecurity();
+            security.AddAccessRule(new EventWaitHandleAccessRule(WindowsIdentity.GetCurrent().User,
+                EventWaitHandleRights.FullControl, AccessControlType.Allow));
+            bool createdNew;
+            wakeSignal = new EventWaitHandle(false, EventResetMode.AutoReset, WakeSignalName, out createdNew, security);
+            ThreadPool.RegisterWaitForSingleObject(wakeSignal, delegate
+            {
+                if (waking) return;
+                Log("唤醒：再次运行了 ScreenOff");
+                RequestWake();
+            }, null, Timeout.Infinite, true);
+        }
+
+        // 把 "ctrl+alt" 这样的组合键解析成虚拟键码，写法不对返回 null
+        static HashSet<int> ParseKeys(string text)
+        {
+            HashSet<int> keys = new HashSet<int>();
+            foreach (string name in text.ToLowerInvariant().Split('+'))
+            {
+                int number;
+                if (name == "ctrl") keys.Add((int)Keys.ControlKey);
+                else if (name == "alt") keys.Add((int)Keys.Menu);
+                else if (name == "shift") keys.Add((int)Keys.ShiftKey);
+                else if (name == "win") keys.Add((int)Keys.LWin);
+                else if (name.Length == 1 && (name[0] >= 'a' && name[0] <= 'z' || name[0] >= '0' && name[0] <= '9'))
+                    keys.Add(char.ToUpperInvariant(name[0]));
+                else if (name.StartsWith("f") && int.TryParse(name.Substring(1), out number) && number >= 1 && number <= 12)
+                    keys.Add((int)Keys.F1 + number - 1);
+                else return null;
+            }
+            return keys;
+        }
+
+        // 记录真实键盘的按下/松开，返回这一下之后组合键是否已全部按住
+        static bool WakeKeysHeld(int vkey, bool down)
+        {
+            // 原始输入里左右 Ctrl / Alt / Shift 是同一个键码，只有 Win 键分左右
+            if (vkey == (int)Keys.RWin) vkey = (int)Keys.LWin;
+            if (!down)
+            {
+                keysDown.Remove(vkey);
+                return false;
+            }
+            keysDown.Add(vkey);
+            return wakeKeys.IsSubsetOf(keysDown);
+        }
+
+        static IntPtr KeyboardProc(int nCode, IntPtr wParam, IntPtr lParam)
+        {
+            if (nCode >= 0 && armed && !waking
+                && ShouldBlockKey(Marshal.ReadInt32(lParam, 0), (uint)Marshal.ReadInt32(lParam, 8))) // KBDLLHOOKSTRUCT.vkCode / flags
+                return new IntPtr(1);
+            return Native.CallNextHookEx(keyboardHook, nCode, wParam, lParam);
+        }
+
+        // 钩子里不知道按键来自哪个设备，而且拦下的键不会再产生原始输入，所以：
+        // - 注入的（脚本、Moonlight、UU 触屏软键盘）放行
+        // - UU 键鼠模式走虚拟 HID，和真实键盘分不开。最近用过它就全部放行，宁可漏拦也不能拦掉远程的键盘
+        // - 唤醒组合键放行，由原始输入判断是不是真实键盘按的
+        static bool ShouldBlockKey(int vkey, uint flags)
+        {
+            // 松开一律放行，免得息屏前按下的键卡住
+            if ((flags & (Native.LLKHF_INJECTED | Native.LLKHF_UP)) != 0) return false;
+            if ((DateTime.UtcNow - lastVirtualHid).TotalMinutes < RemotePauseMinutes) return false;
+
+            // 钩子里的修饰键分左右，换成和 wakeKeys 一样不分左右的键码
+            bool modifier = true;
+            if (vkey == (int)Keys.RWin) vkey = (int)Keys.LWin;
+            if (vkey == (int)Keys.LControlKey || vkey == (int)Keys.RControlKey) vkey = (int)Keys.ControlKey;
+            else if (vkey == (int)Keys.LMenu || vkey == (int)Keys.RMenu) vkey = (int)Keys.Menu;
+            else if (vkey == (int)Keys.LShiftKey || vkey == (int)Keys.RShiftKey) vkey = (int)Keys.ShiftKey;
+            else modifier = vkey == (int)Keys.LWin;
+
+            if (!wakeKeys.Contains(vkey)) return true;
+            if (modifier) return false;
+            // 组合键里的普通键，要修饰键都按住了才放行，不然单独按它会传给程序
+            foreach (int k in ModifierKeys)
+                if (wakeKeys.Contains(k) && !keysDown.Contains(k)) return true;
+            return false;
         }
 
         // 只用来记下最近一次鼠标事件是不是程序注入的：精确式触摸板的原始输入不带设备句柄，
@@ -935,7 +2036,7 @@ namespace ScreenOff
 
         static void OnRawInput(IntPtr hRawInput)
         {
-            if (!armed || waking) return;
+            if (!armed && !Watching || waking) return;
 
             uint headerSize = (uint)(8 + 2 * IntPtr.Size); // RAWINPUTHEADER
             uint size = 0;
@@ -965,6 +2066,7 @@ namespace ScreenOff
                     source = DeviceName(device);
                     if (IsVirtualInputDevice(source))
                     {
+                        if (IsVirtualHid(source)) lastVirtualHid = DateTime.UtcNow;
                         LogIgnoredOnce(device, "虚拟键鼠 " + source);
                         return;
                     }
@@ -975,9 +2077,12 @@ namespace ScreenOff
                 {
                     int flags = Marshal.ReadInt16(buf, data + 2) & 0xFFFF;
                     int vkey = Marshal.ReadInt16(buf, data + 6) & 0xFFFF;
-                    if ((flags & Native.RI_KEY_BREAK) == 0 && vkey != 0xFF) reason = "按键";
+                    bool down = (flags & Native.RI_KEY_BREAK) == 0;
+                    if (vkey == 0xFF) return;
+                    if (wakeKeys == null) { if (down) reason = "按键"; }
+                    else if (WakeKeysHeld(vkey, down)) reason = "组合键";
                 }
-                else if (type == Native.RIM_TYPEMOUSE)
+                else if (type == Native.RIM_TYPEMOUSE && wakeKeys == null)
                 {
                     int usFlags = Marshal.ReadInt16(buf, data) & 0xFFFF;
                     int buttons = Marshal.ReadInt16(buf, data + 4) & 0xFFFF;
@@ -995,8 +2100,7 @@ namespace ScreenOff
                 }
                 if (reason == null) return;
 
-                Log("唤醒：" + reason + "，来源 " + source);
-                RequestWake();
+                onRealInput(reason, source, type == Native.RIM_TYPEKEYBOARD);
             }
             finally { Marshal.FreeHGlobal(buf); }
         }
@@ -1029,10 +2133,15 @@ namespace ScreenOff
         //   （触摸键盘 / 文本输入，UU 远程触屏模式的软键盘走这里）。真实设备的路径形如 \\?\HID#VID_xxx#...#{GUID}，前缀之后没有反斜杠
         static bool IsVirtualInputDevice(string name)
         {
-            string n = name.ToUpperInvariant();
-            if (n.Contains("VHF") || n.Contains("ROOT#") || n.Contains("ROOT&")) return true;
-            string rest = n.StartsWith(@"\\?\") ? n.Substring(4) : n;
+            if (IsVirtualHid(name)) return true;
+            string rest = name.StartsWith(@"\\?\") ? name.Substring(4) : name;
             return rest.IndexOf('\\') >= 0;
+        }
+
+        static bool IsVirtualHid(string name)
+        {
+            string n = name.ToUpperInvariant();
+            return n.Contains("VHF") || n.Contains("ROOT#") || n.Contains("ROOT&");
         }
 
         static void RequestWake()
@@ -1075,19 +2184,20 @@ namespace ScreenOff
             exitTimer.Start();
         }
 
-        static void Unhook()
+        public static void Unhook()
         {
             if (mouseHook != IntPtr.Zero) { Native.UnhookWindowsHookEx(mouseHook); mouseHook = IntPtr.Zero; }
+            if (keyboardHook != IntPtr.Zero) { Native.UnhookWindowsHookEx(keyboardHook); keyboardHook = IntPtr.Zero; }
             if (rawInput != null) { rawInput.DestroyHandle(); rawInput = null; }
         }
 
         // 每个被忽略的来源只记一次，方便确认远程软件的输入确实被挡住了
         static void LogIgnoredOnce(IntPtr device, string what)
         {
-            if (ignoredLogged.Add(device)) Log("忽略：" + what);
+            if (!Watching && ignoredLogged.Add(device)) Log("忽略：" + what);
         }
 
-        static void Log(string message)
+        public static void Log(string message)
         {
             try { File.AppendAllText(logPath, DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") + " " + message + Environment.NewLine); }
             catch (Exception) { }
