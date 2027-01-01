@@ -28,6 +28,7 @@
 //   --wake          只唤醒：正在息屏就唤醒，没在息屏就什么也不做
 //   --wake-keys K   只有真实键盘同时按住组合键 K 才唤醒，如 ctrl+alt、ctrl+shift+f12；any 表示任何输入都唤醒。不写就用窗口里保存的设置
 //   --block-keyboard [on|off]  只用组合键唤醒时，息屏期间屏蔽本机键盘。不写就用窗口里保存的设置
+//   --mute [on|off]  息屏期间静音，亮屏后恢复；息屏前就已经静音的不会恢复。不写就用窗口里保存的设置
 //   --idle N        空闲 N 分钟自动息屏：常驻托盘、登录时自动启动。--idle off 关闭；只写 --idle 是启动常驻程序本身
 //   --timeout N     N 秒后自动唤醒（测试用）
 //   --install       注册计划任务，以后启动不再弹 UAC（会弹一次 UAC）
@@ -867,6 +868,79 @@ namespace ScreenOff
         }
     }
 
+    // 系统静音（和任务栏音量图标的静音是同一个开关），接口见 mmdeviceapi.h / endpointvolume.h
+    static class Sound
+    {
+        [ComImport, Guid("BCDE0395-E52F-467C-8E3D-C4579291692E")]
+        class MMDeviceEnumerator { }
+
+        // 三个接口都只声明到用得着的方法为止，前面的方法用来占住虚表位置，顺序不能变
+        [ComImport, Guid("A95664D2-9614-4F35-A746-DE8DB63617E6"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+        interface IMMDeviceEnumerator
+        {
+            void EnumAudioEndpoints(int dataFlow, uint stateMask, out IntPtr devices);
+            void GetDefaultAudioEndpoint(int dataFlow, int role, out IMMDevice device);
+            void GetDevice([MarshalAs(UnmanagedType.LPWStr)] string id, out IMMDevice device);
+        }
+
+        [ComImport, Guid("D666063F-1587-4E43-81F1-B948E807363F"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+        interface IMMDevice
+        {
+            void Activate(ref Guid iid, uint clsCtx, IntPtr activationParams, [MarshalAs(UnmanagedType.IUnknown)] out object instance);
+            void OpenPropertyStore(uint access, out IntPtr properties);
+            void GetId([MarshalAs(UnmanagedType.LPWStr)] out string id);
+        }
+
+        [ComImport, Guid("5CDF2C82-841E-4546-9722-0CF74078229A"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+        interface IAudioEndpointVolume
+        {
+            void RegisterControlChangeNotify(IntPtr notify);
+            void UnregisterControlChangeNotify(IntPtr notify);
+            void GetChannelCount(out uint count);
+            void SetMasterVolumeLevel(float db, IntPtr context);
+            void SetMasterVolumeLevelScalar(float level, IntPtr context);
+            void GetMasterVolumeLevel(out float db);
+            void GetMasterVolumeLevelScalar(out float level);
+            void SetChannelVolumeLevel(uint channel, float db, IntPtr context);
+            void SetChannelVolumeLevelScalar(uint channel, float level, IntPtr context);
+            void GetChannelVolumeLevel(uint channel, out float db);
+            void GetChannelVolumeLevelScalar(uint channel, out float level);
+            void SetMute([MarshalAs(UnmanagedType.Bool)] bool mute, IntPtr context);
+            void GetMute([MarshalAs(UnmanagedType.Bool)] out bool mute);
+        }
+
+        // 静音当前的默认输出设备，返回它的 ID；本来就静音时什么也不做，返回 null
+        public static string MuteDefault()
+        {
+            IMMDevice device;
+            ((IMMDeviceEnumerator)new MMDeviceEnumerator()).GetDefaultAudioEndpoint(0, 0, out device); // eRender, eConsole
+            IAudioEndpointVolume volume = VolumeOf(device);
+            bool muted;
+            volume.GetMute(out muted);
+            if (muted) return null;
+            string id;
+            device.GetId(out id);
+            volume.SetMute(true, IntPtr.Zero);
+            return id;
+        }
+
+        // 按 ID 找回当时静音的设备：息屏期间默认设备可能换过
+        public static void Unmute(string id)
+        {
+            IMMDevice device;
+            ((IMMDeviceEnumerator)new MMDeviceEnumerator()).GetDevice(id, out device);
+            VolumeOf(device).SetMute(false, IntPtr.Zero);
+        }
+
+        static IAudioEndpointVolume VolumeOf(IMMDevice device)
+        {
+            Guid iid = typeof(IAudioEndpointVolume).GUID;
+            object volume;
+            device.Activate(ref iid, 23, IntPtr.Zero, out volume); // CLSCTX_ALL
+            return (IAudioEndpointVolume)volume;
+        }
+    }
+
     // 窗口里保存的设置。命令行参数优先于这里
     static class Settings
     {
@@ -884,6 +958,12 @@ namespace ScreenOff
         {
             get { return Convert.ToInt32(Registry.GetValue(Key, "BlockKeyboard", null) ?? 0) != 0; }
             set { Registry.SetValue(Key, "BlockKeyboard", value ? 1 : 0); }
+        }
+
+        public static bool Mute
+        {
+            get { return Convert.ToInt32(Registry.GetValue(Key, "Mute", null) ?? 0) != 0; }
+            set { Registry.SetValue(Key, "Mute", value ? 1 : 0); }
         }
 
         public static int IdleMinutes
@@ -1412,6 +1492,7 @@ namespace ScreenOff
         readonly ComboBox wakeMode = new ComboBox(); // 0：任何输入，1：只用组合键
         readonly KeyBox wakeBox = new KeyBox();
         readonly CheckBox blockKeyboard = new CheckBox();
+        readonly CheckBox mute = new CheckBox();
         readonly KeyBox hotkeyBox = new KeyBox();
         readonly LinkLabel uacLink, warning;
         string hotkeyError, windowsPage;
@@ -1466,6 +1547,9 @@ namespace ScreenOff
             blockKeyboard.Text = "屏蔽本机键盘";
             blockKeyboard.AutoSize = true;
             AddRow("", blockKeyboard, "息屏时别人按键盘不会影响正在运行的程序，鼠标不屏蔽。\n用 UU 键鼠模式远程时会自动暂停屏蔽。");
+            mute.Text = "息屏时静音";
+            mute.AutoSize = true;
+            AddRow("声音", mute, "亮屏后自动恢复声音。\n息屏前就已经静音的话，亮屏后还是静音。");
             hotkeyBox.Prompt = "按下快捷键，Delete 清除";
             AddRow("快捷键", hotkeyBox, "在任何地方按下就息屏，再按一次唤醒，远程也能用。");
 
@@ -1483,6 +1567,7 @@ namespace ScreenOff
             wakeBox.Value = saved == Settings.WakeAny ? "ctrl+alt" : saved;
             wakeMode.SelectedIndex = saved == Settings.WakeAny ? 0 : 1;
             blockKeyboard.Checked = Settings.BlockKeyboard;
+            mute.Checked = Settings.Mute;
             hotkeyBox.Value = OffShortcut.Hotkey;
             autoOff.Checked = IdleWatcher.Enabled;
             idleMinutes.Value = Math.Max(idleMinutes.Minimum, Math.Min(idleMinutes.Maximum, Settings.IdleMinutes));
@@ -1505,6 +1590,7 @@ namespace ScreenOff
                 SaveWake();
             };
             blockKeyboard.CheckedChanged += delegate { Settings.BlockKeyboard = blockKeyboard.Checked; };
+            mute.CheckedChanged += delegate { Settings.Mute = mute.Checked; };
             hotkeyBox.Entered += SaveHotkey;
             Activated += delegate { UpdateRows(); }; // 可能刚去改了 Windows 的设置
             ResumeLayout(true);
@@ -1706,6 +1792,7 @@ namespace ScreenOff
         static long moveAccum;
         static DateTime lastPhysicalMove = DateTime.MinValue;
         static int savedBrightness = -1;
+        static string mutedDevice; // 由本程序静音、亮屏后要恢复的设备，null 表示没有
 
         [STAThread]
         static int Main(string[] args)
@@ -1713,7 +1800,7 @@ namespace ScreenOff
             bool dim = true, forceOverlay = false, install = false, uninstall = false, wakeOnly = false, byHotkey = false, triedElevation = false;
             int timeoutSec = 0;
             string wakeText = null;
-            bool? blockArg = null;
+            bool? blockArg = null, muteArg = null;
             bool idle = false;
             string idleText = null;
             for (int i = 0; i < args.Length; i++)
@@ -1726,6 +1813,7 @@ namespace ScreenOff
                 else if (a == HotkeyFlag) byHotkey = true;
                 else if (a == "--wake-keys") wakeText = i + 1 < args.Length ? args[++i].ToLowerInvariant() : "";
                 else if (a == "--block-keyboard") blockArg = ReadSwitch(args, ref i);
+                else if (a == "--mute") muteArg = ReadSwitch(args, ref i);
                 else if (a == "--idle")
                 {
                     idle = true;
@@ -1813,17 +1901,20 @@ namespace ScreenOff
 
                 Application.SetUnhandledExceptionMode(UnhandledExceptionMode.CatchException);
                 Application.ThreadException += delegate(object s, ThreadExceptionEventArgs e) { Log("出错：" + e.Exception.Message); Wake(); };
-                AppDomain.CurrentDomain.UnhandledException += delegate { RestoreBrightness(); };
+                AppDomain.CurrentDomain.UnhandledException += delegate { RestoreBrightness(); RestoreSound(); };
+                // 息屏时关机或注销不会走到下面的 finally，而静音状态重启后还在
+                SystemEvents.SessionEnded += delegate { RestoreSound(); };
 
                 try
                 {
-                    Run(dim, forceOverlay, blockKeyboard, timeoutSec);
+                    Run(dim, forceOverlay, blockKeyboard, muteArg ?? Settings.Mute, timeoutSec);
                 }
                 finally
                 {
                     Unhook();
                     if (virtualScreen != null) virtualScreen.Stop();
                     RestoreBrightness();
+                    RestoreSound();
                     Native.SetThreadExecutionState(Native.ES_CONTINUOUS);
                 }
             }
@@ -1838,7 +1929,7 @@ namespace ScreenOff
             return next != "off";
         }
 
-        static void Run(bool dim, bool forceOverlay, bool blockKeyboard, int timeoutSec)
+        static void Run(bool dim, bool forceOverlay, bool blockKeyboard, bool mute, int timeoutSec)
         {
             // 阻止系统睡眠和自动关屏（关屏在 Modern Standby 机器上会进入待机、断网）
             Native.SetThreadExecutionState(Native.ES_CONTINUOUS | Native.ES_SYSTEM_REQUIRED | Native.ES_DISPLAY_REQUIRED);
@@ -1874,6 +1965,9 @@ namespace ScreenOff
                 };
                 topTimer.Start();
             }
+
+            // 也要等显示切换完成：用外接显示器的喇叭时，切换后默认输出设备会变
+            if (mute) MuteSound();
 
             // 显示切换完成后再开始监听：钩子回调在本线程执行，线程卡住太久钩子会被系统摘掉
             StartListening(delegate(string reason, string source, bool keyboard)
@@ -2201,6 +2295,29 @@ namespace ScreenOff
         {
             try { File.AppendAllText(logPath, DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") + " " + message + Environment.NewLine); }
             catch (Exception) { }
+        }
+
+        static void MuteSound()
+        {
+            try
+            {
+                mutedDevice = Sound.MuteDefault();
+                Log(mutedDevice != null ? "已静音" : "本来就是静音，亮屏后不恢复");
+            }
+            catch (Exception e) { Log("没能静音：" + e.Message); } // 比如没有输出设备
+        }
+
+        static void RestoreSound()
+        {
+            string id = mutedDevice;
+            mutedDevice = null;
+            if (id == null) return;
+            try
+            {
+                Sound.Unmute(id);
+                Log("已恢复声音");
+            }
+            catch (Exception e) { Log("没能恢复声音：" + e.Message); } // 比如蓝牙耳机已经断开
         }
 
         static void RestoreBrightness()

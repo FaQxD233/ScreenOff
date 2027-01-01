@@ -92,6 +92,7 @@ Changes in the window are saved immediately. Hover over an item for an explanati
 
 - **自动息屏 (Automatic screen off)** — turns the screen off after the real keyboard and mouse have been idle for a while; see below. Off by default.
 - **唤醒方式 (How to wake)** — 动鼠标或按任意键: move the mouse or press any key; 只用组合键: a key combination only. With a key combination you can also tick 屏蔽本机键盘 (Block the local keyboard).
+- **息屏时静音 (Mute while the screen is off)** — mutes the sound and turns it back on together with the screen. If the sound was already muted before, it stays muted. Off by default.
 - **快捷键 (Hotkey)** — turns the screen off from anywhere, and wakes it if pressed again. Nothing stays resident: it is a Start menu shortcut (`ScreenOff Now`) with a shortcut key, handled by Windows, so it can take three or four seconds to react. Press Delete in the box to clear it.
 
 ### Command line
@@ -106,6 +107,7 @@ Running without options opens the window; any option skips it.
 | `--wake` | Only wake: wakes the screen if it is off, otherwise does nothing (for scripts) |
 | `--wake-keys K` | Wake only while key combination K is held, e.g. `ctrl+alt` or `ctrl+shift+f12`; `any` means any input. Defaults to the setting saved in the window |
 | `--block-keyboard [on\|off]` | Block the local keyboard while the screen is off; needs a wake key combination. Defaults to the setting saved in the window |
+| `--mute [on\|off]` | Mute the sound while the screen is off and restore it afterwards. Defaults to the setting saved in the window |
 | `--idle N` | Turn on automatic screen off after N idle minutes and start it when you sign in to Windows. `--idle off` turns it off |
 | `--timeout N` | Wake automatically after N seconds (for testing) |
 | `--install` | Register the scheduled task so turning the screen off needs no UAC prompt |
@@ -147,6 +149,8 @@ What **blocking the local keyboard** covers:
 - **A pen in Windows Ink mode does not wake the screen** — pen input goes through the digitizer channel, which ScreenOff does not listen to. Mouse mode works.
 - A remote tool that uses a generic virtual HID driver such as `vmulti` looks the same as a pen tablet and may wake the screen. Check the device path in the log and add a keyword to `IsVirtualInputDevice`.
 - If overlay mode is killed, brightness stays at 0 — use the Fn brightness keys to restore it.
+- **Muting only affects the output device in use when the screen turns off** — if the output switches to another device later (for example after unplugging headphones), that device is not muted. Remote tools that capture the system sound (WASAPI loopback) still get it.
+- If ScreenOff is killed, or the muted device (such as a Bluetooth headset) is disconnected when the screen comes back on, the sound stays muted — unmute it by hand.
 - Windows remembers that the "built-in + Parsec virtual monitor" combination was last used as "second screen only". If you also use the Parsec virtual monitor elsewhere, it may start in that mode; press Win+P to switch back.
 
 ## Tested on
